@@ -66,6 +66,9 @@ struct KeychainZaiTokenStore: ZaiTokenStoring {
     }
 
     func storeToken(_ token: String?) throws {
+        // Invalidate ProviderTokenResolver cache so next read gets fresh value
+        ProviderTokenResolver.invalidateCache(account: self.account)
+
         let cleaned = token?.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned == nil || cleaned?.isEmpty == true {
             try self.deleteTokenIfPresent()

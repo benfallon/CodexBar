@@ -66,6 +66,9 @@ struct KeychainMiniMaxCookieStore: MiniMaxCookieStoring {
     }
 
     func storeCookieHeader(_ header: String?) throws {
+        // Invalidate ProviderTokenResolver cache so next read gets fresh value
+        ProviderTokenResolver.invalidateCache(account: self.account)
+
         guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty
         else {

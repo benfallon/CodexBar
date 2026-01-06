@@ -26,6 +26,34 @@ public enum ProviderTokenResolver {
     private static let copilotAccount = "copilot-api-token"
     private static let minimaxAccount = "minimax-cookie"
 
+    // MARK: - Cache to avoid repeated keychain access
+
+    private struct CacheEntry {
+        let token: String?
+        let timestamp: Date
+    }
+
+    // Cache validity: 5 minutes - avoids repeated keychain prompts within a session
+    private static let cacheValidityDuration: TimeInterval = 300
+
+    // nonisolated(unsafe) is used for synchronous access from any thread
+    private nonisolated(unsafe) static var tokenCache: [String: CacheEntry] = [:]
+    private static let cacheLock = NSLock()
+
+    /// Invalidate all cached tokens (call after keychain changes)
+    public static func invalidateCache() {
+        self.cacheLock.lock()
+        defer { self.cacheLock.unlock() }
+        self.tokenCache.removeAll()
+    }
+
+    /// Invalidate a specific account's cached token
+    public static func invalidateCache(account: String) {
+        self.cacheLock.lock()
+        defer { self.cacheLock.unlock() }
+        self.tokenCache.removeValue(forKey: account)
+    }
+
     public static func zaiToken(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
         self.zaiResolution(environment: environment)?.token
     }
@@ -41,7 +69,11 @@ public enum ProviderTokenResolver {
     public static func zaiResolution(
         environment: [String: String] = ProcessInfo.processInfo.environment) -> ProviderTokenResolution?
     {
-        if let token = self.keychainToken(service: self.keychainService, account: self.zaiAccount) {
+        if let token = self.cachedKeychainToken(
+            service: self.keychainService,
+            account: self.zaiAccount,
+            promptKind: .zaiToken)
+        {
             return ProviderTokenResolution(token: token, source: .keychain)
         }
         if let token = ZaiSettingsReader.apiToken(environment: environment) {
@@ -53,7 +85,11 @@ public enum ProviderTokenResolver {
     public static func copilotResolution(
         environment: [String: String] = ProcessInfo.processInfo.environment) -> ProviderTokenResolution?
     {
-        if let token = self.keychainToken(service: self.keychainService, account: self.copilotAccount) {
+        if let token = self.cachedKeychainToken(
+            service: self.keychainService,
+            account: self.copilotAccount,
+            promptKind: .copilotToken)
+        {
             return ProviderTokenResolution(token: token, source: .keychain)
         }
         if let token = self.cleaned(environment["COPILOT_API_TOKEN"]) {
@@ -65,7 +101,11 @@ public enum ProviderTokenResolver {
     public static func minimaxResolution(
         environment: [String: String] = ProcessInfo.processInfo.environment) -> ProviderTokenResolution?
     {
-        if let token = self.keychainToken(service: self.keychainService, account: self.minimaxAccount) {
+        if let token = self.cachedKeychainToken(
+            service: self.keychainService,
+            account: self.minimaxAccount,
+            promptKind: .minimaxCookie)
+        {
             return ProviderTokenResolution(token: token, source: .keychain)
         }
         if let token = MiniMaxSettingsReader.cookieHeader(environment: environment) {
@@ -90,8 +130,49 @@ public enum ProviderTokenResolver {
         return value.isEmpty ? nil : value
     }
 
-    private static func keychainToken(service: String, account: String) -> String? {
+    /// Reads token from cache or keychain with preflight check to avoid unexpected system prompts.
+    private static func cachedKeychainToken(
+        service: String,
+        account: String,
+        promptKind: KeychainPromptContext.Kind) -> String?
+    {
+        // Check cache first
+        self.cacheLock.lock()
+        if let entry = self.tokenCache[account],
+           Date().timeIntervalSince(entry.timestamp) < self.cacheValidityDuration
+        {
+            self.cacheLock.unlock()
+            return entry.token
+        }
+        self.cacheLock.unlock()
+
+        // Not in cache or expired - fetch from keychain
+        let token = self.keychainToken(service: service, account: account, promptKind: promptKind)
+
+        // Update cache (even for nil results to avoid repeated prompts for missing items)
+        self.cacheLock.lock()
+        self.tokenCache[account] = CacheEntry(token: token, timestamp: Date())
+        self.cacheLock.unlock()
+
+        return token
+    }
+
+    private static func keychainToken(
+        service: String,
+        account: String,
+        promptKind: KeychainPromptContext.Kind) -> String?
+    {
         #if canImport(Security)
+        // Preflight check to determine if user interaction will be required
+        if case .interactionRequired = KeychainAccessPreflight
+            .checkGenericPassword(service: service, account: account)
+        {
+            KeychainPromptHandler.handler?(KeychainPromptContext(
+                kind: promptKind,
+                service: service,
+                account: account))
+        }
+
         var result: CFTypeRef?
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -122,6 +203,7 @@ public enum ProviderTokenResolver {
         #else
         _ = service
         _ = account
+        _ = promptKind
         return nil
         #endif
     }
